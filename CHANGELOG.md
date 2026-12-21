@@ -2,6 +2,12 @@
 
 Notable changes to the **Blamely CLI** follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project uses [semantic versioning](https://semver.org/).
 
+## [1.8.8] - 2026-12-21
+
+### Fixed
+
+- **The Windows setup wizard finishes setting up Blamely again.** After copying its files, the setup showed the error `Internal error: Unknown constant "userprofile"` and skipped its last step. Blamely looked installed and was on your PATH, but the background agent, git hooks, AI-tool hooks and IDE plugins were never set up, so nothing was recorded. The setup now completes this step. If you installed with the affected setup, run the new setup again, or run `"%LOCALAPPDATA%\Programs\Blamely\blamely.exe" install` once in your own (non-administrator) session.
+
 ## [1.8.7] - 2026-11-17
 
 ### Fixed
