@@ -157,7 +157,10 @@ procedure RunBlamelyInstall();
 var
   ResultCode: Integer;
 begin
-  InstallLog := ExpandConstant('{userprofile}\.blamely\last-install.log');
+  // {%USERPROFILE} (env var), NOT {userprofile}: Inno has no such constant, and
+  // ExpandConstant raises "Unknown constant" at runtime — aborting this procedure
+  // before the Exec below, so `blamely install` never ran.
+  InstallLog := ExpandConstant('{%USERPROFILE}\.blamely\last-install.log');
   WizardForm.StatusLabel.Caption :=
     'Setting up Blamely — IDE plugins, git hooks, and the background agent...';
   if not Exec(ExpandConstant('{app}\blamely.exe'), 'install',
