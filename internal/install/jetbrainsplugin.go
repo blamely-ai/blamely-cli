@@ -89,7 +89,9 @@ type JetBrainsPluginResult struct {
 // silently forwarded to an already-running instance and do nothing useful —
 // the marketplace download is the only mechanism that works regardless of
 // whether the IDE is currently open.
-func InstallJetBrainsPlugins() []JetBrainsPluginResult {
+//
+// prompt allows asking the user to close a running IDE (see extractWithCloseRetry).
+func InstallJetBrainsPlugins(prompt bool) []JetBrainsPluginResult {
 	ides, err := findJetBrainsIDEs()
 	if err != nil || len(ides) == 0 {
 		return nil
@@ -143,7 +145,7 @@ func InstallJetBrainsPlugins() []JetBrainsPluginResult {
 		if alreadyPresent {
 			_ = removeJetBrainsPlugin(ide.PluginsDir)
 		}
-		if eerr := extractWithCloseRetry(cachedZipPath, ide.PluginsDir, ide.Label); eerr != nil {
+		if eerr := extractWithCloseRetry(cachedZipPath, ide.PluginsDir, ide.Label, prompt); eerr != nil {
 			r.Err = eerr
 		} else if alreadyPresent {
 			r.Updated = true
@@ -162,7 +164,7 @@ func InstallJetBrainsPlugins() []JetBrainsPluginResult {
 // common reason a shell installer's "%APPDATA%\JetBrains\<ver>" glob finds
 // nothing → "not find intellij"). The offline + beta installers ship the plugin
 // zip themselves and call this instead of re-implementing discovery in shell.
-func InstallJetBrainsPluginFromZip(zipPath string) []JetBrainsPluginResult {
+func InstallJetBrainsPluginFromZip(zipPath string, prompt bool) []JetBrainsPluginResult {
 	ides, err := findJetBrainsIDEs()
 	if err != nil || len(ides) == 0 {
 		return nil
@@ -177,7 +179,7 @@ func InstallJetBrainsPluginFromZip(zipPath string) []JetBrainsPluginResult {
 		if alreadyPresent {
 			_ = removeJetBrainsPlugin(ide.PluginsDir)
 		}
-		if eerr := extractWithCloseRetry(zipPath, ide.PluginsDir, ide.Label); eerr != nil {
+		if eerr := extractWithCloseRetry(zipPath, ide.PluginsDir, ide.Label, prompt); eerr != nil {
 			r.Err = eerr
 		} else if alreadyPresent {
 			r.Updated = true
@@ -448,7 +450,11 @@ func extractPluginZip(zipPath, pluginsDir string) error {
 // overwriting them fails with ERROR_USER_MAPPED_FILE / sharing-violation — i.e.
 // "the IDE is open". When that happens and we have an interactive terminal, ask
 // the user to close the IDE and retry; otherwise return the error unchanged.
-func extractWithCloseRetry(zipPath, pluginsDir, label string) error {
+//
+// prompt=false never asks. The setup wizard needs that: it runs us in a HIDDEN
+// console, whose stdin still looks interactive, so a prompt nobody can see would
+// hang the wizard forever.
+func extractWithCloseRetry(zipPath, pluginsDir, label string, prompt bool) error {
 	var reader *bufio.Reader
 	for {
 		_ = removeJetBrainsPlugin(pluginsDir) // best-effort; may itself fail if locked
@@ -456,7 +462,7 @@ func extractWithCloseRetry(zipPath, pluginsDir, label string) error {
 		if err == nil {
 			return nil
 		}
-		if !ideRunningLockErr(err) || !stdinInteractive() {
+		if !prompt || !ideRunningLockErr(err) || !stdinInteractive() {
 			return err
 		}
 		if reader == nil {

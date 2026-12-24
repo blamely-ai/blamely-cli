@@ -4,6 +4,7 @@
 ;   - installs blamely.exe to %LOCALAPPDATA%\Programs\Blamely
 ;   - drops sqlite3.exe into ~/.blamely/bin (the IDE plugins' DB reader)
 ;   - adds the install directory to the user PATH
+;   - carries the VS Code / JetBrains plugins, so setup works with no internet access
 ;   - runs `blamely install` to copy the binary to ~/.blamely/bin, register the
 ;     per-user daemon, set git core.hooksPath, and wire each detected AI tool hook
 ;   - runs `blamely uninstall` on removal
@@ -17,11 +18,14 @@
 ;   iscc /DAppVersion=1.7.0 /DArch=x64 ^
 ;        /DSourceDir=path\to\blamely_v1.7.0_windows_amd64 ^
 ;        /DSqlite=path\to\sqlite3.exe ^
+;        /DVsix=path\to\blamely.vsix /DJetBrainsZip=path\to\blamely-intellij.zip ^
 ;        packaging\windows\blamely.iss
 ;   (add /Smysign="signtool ..." + SignTool directive to sign — see README)
 ;
 ; Required /D defines: AppVersion, Arch (x64|arm64), SourceDir (holds blamely.exe),
 ;   Sqlite (path to sqlite3.exe).
+; Optional: Vsix, JetBrainsZip (IDE plugin packages). A plugin left out is
+;   downloaded from its marketplace during setup instead.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -35,6 +39,12 @@
 #endif
 #ifndef Sqlite
   #define Sqlite ""
+#endif
+#ifndef Vsix
+  #define Vsix ""
+#endif
+#ifndef JetBrainsZip
+  #define JetBrainsZip ""
 #endif
 
 ; Inno architecture identifiers: x64 → "x64compatible", arm64 → "arm64".
@@ -86,6 +96,16 @@ Source: "{#SourceDir}\blamelyw.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; look in ~/.blamely/bin FIRST (PATH-independent — a GUI-launched VS Code can't
 ; see PATH), so place it there directly, matching the curl-installer behavior.
 Source: "{#Sqlite}"; DestDir: "{%USERPROFILE}\.blamely\bin"; Flags: ignoreversion
+#endif
+
+; IDE plugins, installed from here by `blamely install --plugins-dir` (see
+; RunBlamelyInstall). The DestNames are the ones internal/install/install.go
+; looks for.
+#if Vsix != ""
+Source: "{#Vsix}"; DestDir: "{app}\plugins"; DestName: "blamely.vsix"; Flags: ignoreversion
+#endif
+#if JetBrainsZip != ""
+Source: "{#JetBrainsZip}"; DestDir: "{app}\plugins"; DestName: "blamely-intellij.zip"; Flags: ignoreversion
 #endif
 
 ; NOTE: `blamely install` is intentionally NOT run from [Run]. It's launched from
@@ -156,6 +176,7 @@ end;
 procedure RunBlamelyInstall();
 var
   ResultCode: Integer;
+  Params: string;
 begin
   // {%USERPROFILE} (env var), NOT {userprofile}: Inno has no such constant, and
   // ExpandConstant raises "Unknown constant" at runtime — aborting this procedure
@@ -163,7 +184,12 @@ begin
   InstallLog := ExpandConstant('{%USERPROFILE}\.blamely\last-install.log');
   WizardForm.StatusLabel.Caption :=
     'Setting up Blamely — IDE plugins, git hooks, and the background agent...';
-  if not Exec(ExpandConstant('{app}\blamely.exe'), 'install',
+  // --non-interactive: this console is hidden, so a prompt (e.g. "close IntelliJ
+  // and press Enter") could never be answered and would hang the wizard.
+  Params := 'install --non-interactive';
+  if DirExists(ExpandConstant('{app}\plugins')) then
+    Params := Params + ' --plugins-dir "' + ExpandConstant('{app}\plugins') + '"';
+  if not Exec(ExpandConstant('{app}\blamely.exe'), Params,
      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log('blamely install failed to launch: ' + IntToStr(ResultCode));
 end;

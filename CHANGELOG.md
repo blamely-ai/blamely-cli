@@ -2,6 +2,17 @@
 
 Notable changes to the **Blamely CLI** follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **The Windows setup works without an internet connection.** The setup file now includes the VS Code and JetBrains plugins and installs them from there, instead of downloading them. For other offline installs, `blamely install --plugins-dir <folder>` does the same with a folder that holds `blamely.vsix` and `blamely-intellij.zip`.
+
+### Fixed
+
+- **Reinstalling offline no longer removes the VS Code extension.** `blamely install` removed the existing extension before installing the new one, so when the download failed you were left with none. It now keeps the one you have.
+- **The Windows setup no longer waits forever when a JetBrains IDE is open.** It could stop at a hidden question asking you to close the IDE. It now finishes and lists that IDE as failed in the installation details; close the IDE and run the setup again.
+
 ## [1.8.8] - 2026-12-21
 
 ### Fixed

@@ -361,7 +361,7 @@ func cmdDetect() *cobra.Command {
 }
 
 func cmdInstall() *cobra.Command {
-	var skipPlugins bool
+	var opts install.RunOptions
 	c := &cobra.Command{
 		Use:   "install",
 		Short: "Install Blamely (Claude hook, global git hook, daemon agent)",
@@ -371,7 +371,7 @@ func cmdInstall() *cobra.Command {
 			if err := install.DropToInvokingUserIfRoot(); err != nil {
 				return err
 			}
-			if err := install.Run(!skipPlugins); err != nil {
+			if err := install.Run(opts); err != nil {
 				return err
 			}
 			// Show the channel's release notes (best-effort; never fails install).
@@ -379,8 +379,11 @@ func cmdInstall() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().BoolVar(&skipPlugins, "skip-plugins", false,
+	c.Flags().BoolVar(&opts.SkipPlugins, "skip-plugins", false,
 		"skip installing the VS Code-family/JetBrains IDE plugins (CLI + hooks only — handy for local dev builds)")
+	c.Flags().StringVar(&opts.PluginsDir, "plugins-dir", "",
+		"install the IDE plugins from blamely.vsix / blamely-intellij.zip in this directory instead of downloading them (air-gapped)")
+	c.Flags().BoolVar(&opts.NonInteractive, "non-interactive", false, "never prompt (used by the setup wizard)")
 	return c
 }
 
@@ -476,7 +479,7 @@ func cmdInstallJetbrainsZip() *cobra.Command {
 		Hidden: true,
 		Args:   cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			results := install.InstallJetBrainsPluginFromZip(args[0])
+			results := install.InstallJetBrainsPluginFromZip(args[0], true)
 			n := 0
 			for _, r := range results {
 				if r.Err != nil {
