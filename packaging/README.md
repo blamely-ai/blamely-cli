@@ -32,7 +32,8 @@ verification commands, and the security-team review guide. Real trust hooks
 
 The installer ([`windows/blamely.iss`](windows/blamely.iss)) is per-user (no UAC):
 it installs `blamely.exe` to `%LOCALAPPDATA%\Programs\Blamely`, drops `sqlite3.exe`
-into `~/.blamely/bin` (the IDE plugins' DB reader), adds the app dir to the user
+into `~/.blamely/bin` (the IDE plugins' DB reader), puts the VS Code and JetBrains
+plugins in `{app}\plugins` (so setup needs no internet access), adds the app dir to the user
 PATH, then runs the bundled **code-signed `blamely.exe` directly** — no PowerShell,
 cmd, or script, and no console window (the EDR/SmartScreen-friendly design).
 `blamely install` writes its own report to `%USERPROFILE%\.blamely\last-install.log`,
@@ -99,12 +100,18 @@ Requires [Inno Setup 6](https://jrsoftware.org/isdl.php) and the Windows SDK
 iscc /DAppVersion=1.7.0 /DArch=x64 ^
      /DSourceDir=dist\blamely_v1.7.0_windows_amd64 ^
      /DSqlite=dist\sqlite3.exe ^
+     /DVsix=dist\blamely.vsix /DJetBrainsZip=dist\blamely-intellij.zip ^
      /Oout /Fblamely-setup-x64 ^
      packaging\windows\blamely.iss
 
 signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 ^
   /f cert\blamely-codesign.pfx /p <PFX_PASS> out\blamely-setup-x64.exe
 ```
+
+(Leave out `/DVsix` / `/DJetBrainsZip` and setup downloads that plugin instead. In
+CI they come from the same tag's release, published by the `vscode-plugin` and
+`intellij-plugin` repos: tag those too, or the installer job waits 30 minutes per
+missing plugin and then fails.)
 
 (`/DArch=arm64` for the ARM build. `/p` is omitted automatically in CI when the
 cert is passwordless.)
