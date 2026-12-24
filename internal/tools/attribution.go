@@ -74,7 +74,11 @@ func captureBaselineForCall(cwd, toolName string, input json.RawMessage, repoSna
 		// live in the patch body): documented gap.
 		if !*repoSnapshotTaken {
 			*repoSnapshotTaken = true
+			// If this process is stopped before the snapshot is complete, the
+			// mark it leaves tells the post-hook not to trust the disk diff.
+			done := beginRepoSnapshot(cwd)
 			captureShellBaselines(cwd)
+			done()
 		}
 		return
 	}
@@ -103,14 +107,43 @@ var readOnlyToolNames = map[string]bool{
 	// title. Unlisted, it went down the disk path and showed in `blamely doctor`
 	// as an unrecognised payload on every machine running Copilot Chat.
 	"rename_chat": true,
+	// The rest of VS Code Copilot's tools that cannot write a file, by the names
+	// the model calls them (the ToolName table in the Copilot Chat extension).
+	// None of them names a file in file_path/filePath/path, so each one took the
+	// repo-wide snapshot before it ran and a `git status` after: a search cost
+	// more git processes than an edit. grep_search alone is most of what an
+	// agent does while it reads a codebase.
+	"grep_search": true, "file_search": true, "semantic_search": true,
+	"search_workspace_symbols": true, "test_search": true, "tool_search": true,
+	"read_project_structure": true, "view_image": true,
+	"get_errors": true, "get_changed_files": true, "get_vscode_api": true,
+	"read_notebook_cell_output": true,
+	"fetch_webpage":             true, "github_repo": true, "github_text_search": true,
+	"get_terminal_output": true, "terminal_selection": true, "terminal_last_command": true,
+	"kill_terminal": true, "get_task_output": true,
+	"manage_todo_list": true, "switch_agent": true, "skill": true,
+	"resolve_memory_file_uri": true,
+	"vscode_get_confirmation": true, "vscode_get_confirmation_with_options": true,
+	"vscode_get_terminal_confirmation": true,
+	// Subagents that only search and read.
+	"search_subagent": true, "explore_subagent": true,
+	// Browser tools act on a page, not on the work tree. (run_playwright_code
+	// runs arbitrary code and stays unlisted.)
+	"open_browser_page": true, "navigate_page": true, "read_page": true,
+	"screenshot_page": true, "click_element": true, "hover_element": true,
+	"drag_element": true, "type_in_page": true, "handle_dialog": true,
 }
 
 // isReadOnlyToolCall reports whether a tool call only reads. str_replace_editor is
-// both an editor and a viewer; its command says which.
+// both an editor and a viewer; its command says which. A shell tool only reads
+// when its command provably does (isReadOnlyShellCommand).
 func isReadOnlyToolCall(toolName, command string) bool {
 	n := strings.ToLower(toolName)
 	if n == "str_replace_editor" {
 		return strings.EqualFold(command, "view")
+	}
+	if shellToolNames[n] {
+		return isReadOnlyShellCommand(command)
 	}
 	return readOnlyToolNames[n]
 }
@@ -183,6 +216,12 @@ func captureBaselineIfUntracked(absPath string) {
 	if !ok {
 		return
 	}
+	captureBaselineIfUntrackedIn(ctx, absPath)
+}
+
+// captureBaselineIfUntrackedIn is captureBaselineIfUntracked for a caller that
+// already resolved the file's Context.
+func captureBaselineIfUntrackedIn(ctx authorship.Context, absPath string) {
 	if wl, err := authorship.LoadWorkingLog(ctx.RepoRoot, ctx.Branch, ctx.BaseSHA, ctx.RelPath); err == nil && wl != nil {
 		if data, err := os.ReadFile(absPath); err == nil && wl.BlobSHA != "" && sha256Hex(data) != wl.BlobSHA {
 			_, _ = authorship.RecordEditIn(ctx, absPath, authorship.HumanAuthor())
@@ -215,15 +254,40 @@ func captureShellBaselines(cwd string) {
 	if !authorship.Enabled() || cwd == "" {
 		return
 	}
-	for _, root := range gitutil.DiscoverRepos(cwd) {
-		files := changedSourceFiles(root)
+	for _, loc := range locateRepos(cwd) {
+		files := changedSourceFiles(loc.Toplevel)
 		if len(files) == 0 || len(files) > maxShellBaselineFiles {
 			continue
 		}
+		// Every file here belongs to this repo (git status named it), so the one
+		// Location serves all of them. Resolving each file on its own asked git
+		// four questions per file, all with the same answers.
 		for _, rel := range files {
-			captureBaselineIfUntracked(filepath.Join(root, rel))
+			abs := filepath.Join(loc.Toplevel, rel)
+			if ctx, ok := authorship.ContextAt(loc, abs); ok {
+				captureBaselineIfUntrackedIn(ctx, abs)
+			}
 		}
 	}
+}
+
+// locateRepos is gitutil.DiscoverRepos that also resolves each repo's Location.
+// A cwd that is a work tree's root — where an agent normally runs — is located
+// directly, sparing the process DiscoverRepos would spend finding the root that
+// Locate reports anyway.
+func locateRepos(cwd string) []gitutil.Location {
+	if _, err := os.Lstat(filepath.Join(cwd, ".git")); err == nil {
+		if loc := gitutil.Locate(cwd); loc.Toplevel != "" {
+			return []gitutil.Location{loc}
+		}
+	}
+	var out []gitutil.Location
+	for _, root := range gitutil.DiscoverRepos(cwd) {
+		if loc := gitutil.Locate(root); loc.Toplevel != "" {
+			out = append(out, loc)
+		}
+	}
+	return out
 }
 
 func firstNonEmpty(vs ...string) string {
