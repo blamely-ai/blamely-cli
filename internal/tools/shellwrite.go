@@ -37,6 +37,10 @@ type shellWriteOpts struct {
 	// Claude passes a transcript-derived window that covers the command's whole
 	// run; the other tools have no comparable timestamp and take the floor.
 	Window time.Duration
+	// BaselineIncomplete says the pre-hook's repo-wide snapshot did not finish
+	// (repoSnapshotIncomplete). The disk diff then cannot tell the command's
+	// writes from the human's uncommitted work, so nothing is credited.
+	BaselineIncomplete bool
 }
 
 // mtimeWindow is Window with the floor applied — how recently a file must have
@@ -54,6 +58,7 @@ func (o shellWriteOpts) mtimeWindow() time.Duration {
 // beneath it, so an agent started there still gets its shell writes attributed —
 // see DiscoverRepos.
 func recordShellWrites(cwd, command string, o shellWriteOpts) error {
+	o.BaselineIncomplete = o.BaselineIncomplete || repoSnapshotIncomplete(cwd)
 	return recordShellWritesInRoots(gitutil.DiscoverRepos(cwd), command, o)
 }
 
@@ -70,6 +75,15 @@ func recordShellWritesInRoots(roots []string, command string, o shellWriteOpts) 
 
 // recordShellWritesIn is recordShellWrites scoped to one repo root.
 func recordShellWritesIn(root, command string, o shellWriteOpts) error {
+	if o.BaselineIncomplete {
+		// No trustworthy "before" for this command. Take the work tree as it
+		// stands for the baseline instead: what the command wrote is folded in
+		// with whatever the human had uncommitted, and all of it stays Human.
+		// Losing the agent's credit for one command is the honest way to be
+		// wrong; crediting it with the human's lines is not.
+		captureShellBaselines(root)
+		return nil
+	}
 	// Deletions the command performed (e.g. `rm foo.html`), scoped to the
 	// command's actual rm/del targets so a file the USER deleted by hand isn't
 	// swept in. Done first (and unconditionally) so a command that ONLY deletes —

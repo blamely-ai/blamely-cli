@@ -528,20 +528,41 @@ func cmdRecord() *cobra.Command {
 			// the very tools blamely sits in front of. So we record best-effort
 			// and swallow errors (surfaced on stderr for debugging only); a
 			// failed recording must never block the host tool.
+			//
+			// That includes a crash: a panic exits 2, and an agent host reads a
+			// non-zero exit from a PreToolUse hook as "deny this tool call".
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "blamely record %s: %v\n", args[0], r)
+				}
+			}()
+			// A hook lives for one tool call, so the repo lookups it repeats per
+			// file can be answered once (see gitutil.Memoize).
+			gitutil.Memoize()
 
 			// --pre: PreToolUse mode. Snapshot the target file's pre-edit content
 			// as the Attribution baseline (flag-gated, best-effort) instead of
 			// recording an edit. The matching PostToolUse `record` then diffs the
 			// agent's write against this exact baseline.
+			//
+			// The tool waits on this hook, so it runs on a budget: when that is
+			// spent the hook exits 0 and the tool goes ahead without a baseline
+			// (tools.RunPreHook).
 			if pre, _ := cmd.Flags().GetBool("pre"); pre {
-				var err error
-				if args[0] == "opencode" {
-					err = tools.CaptureOpenCodeFromStdin(os.Stdin)
-				} else {
-					err = tools.CaptureBaselineFromStdin(os.Stdin)
-				}
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "blamely record %s --pre: %v\n", args[0], err)
+				budget := tools.PreHookBudget()
+				finished := tools.RunPreHook(budget, func() {
+					var err error
+					if args[0] == "opencode" {
+						err = tools.CaptureOpenCodeFromStdin(os.Stdin)
+					} else {
+						err = tools.CaptureBaselineFromStdin(os.Stdin)
+					}
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "blamely record %s --pre: %v\n", args[0], err)
+					}
+				})
+				if !finished {
+					fmt.Fprintf(os.Stderr, "blamely record %s --pre: gave up after %s; the tool call proceeds without a pre-edit baseline\n", args[0], budget)
 				}
 				return nil
 			}

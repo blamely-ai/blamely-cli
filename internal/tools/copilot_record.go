@@ -142,6 +142,8 @@ func recordCopilotCall(p copilotHookPayload, keys []string) error {
 			TranscriptPath: p.TranscriptPath,
 			WriteSource:    writeSource,
 			DeleteSource:   deleteSource,
+			// Resolved here because this path skips recordShellWrites.
+			BaselineIncomplete: repoSnapshotIncomplete(p.Cwd),
 		})
 	}
 	// No repo to observe: keep the session-marker fallback.
