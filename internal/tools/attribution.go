@@ -30,17 +30,49 @@ func CaptureBaselineFromStdin(r io.Reader) error {
 	if err != nil {
 		return nil
 	}
-	// A batched pre-hook (the Copilot agent runtime's toolCalls) covers several
-	// calls; the repo-wide snapshot is taken at most once for all of them.
-	repoSnapshotTaken := false
-	for _, c := range env.toolCalls() {
-		captureBaselineForCall(env.Cwd, c.Name, c.Input, &repoSnapshotTaken)
+	for _, capture := range markBaselineTargets(env) {
+		capture()
 	}
 	return nil
 }
 
-// captureBaselineForCall snapshots what one tool call is about to write.
-func captureBaselineForCall(cwd, toolName string, input json.RawMessage, repoSnapshotTaken *bool) {
+// markBaselineTargets marks everything the hook's tool calls are about to
+// write, and returns for each target the func that takes its baseline and
+// clears its mark, in order.
+//
+// Every target is marked before the first baseline is taken. This process can
+// be stopped at any point (see RunPreHook), and a target it never reached must
+// look unfinished to its post-hook, not untouched: with no mark, that post-hook
+// diffs the file against HEAD (see baselineMissed).
+//
+// A batched pre-hook (the Copilot agent runtime's toolCalls) covers several
+// calls; the repo-wide snapshot is taken at most once for all of them.
+func markBaselineTargets(env hookEnvelope) (captures []func()) {
+	repoWideMarked := false
+	for _, c := range env.toolCalls() {
+		files, repoWide := baselineTargets(env.Cwd, c.Name, c.Input)
+		for _, fp := range files {
+			done := beginFileBaseline(fp)
+			captures = append(captures, func() {
+				captureBaselineIfUntracked(fp)
+				done()
+			})
+		}
+		if repoWide && !repoWideMarked {
+			repoWideMarked = true
+			done := beginRepoSnapshot(env.Cwd)
+			captures = append(captures, func() {
+				captureShellBaselines(env.Cwd)
+				done()
+			})
+		}
+	}
+	return captures
+}
+
+// baselineTargets is what one tool call is about to write: the files it names,
+// or repoWide when it names none we can read.
+func baselineTargets(cwd, toolName string, input json.RawMessage) (files []string, repoWide bool) {
 	var in struct {
 		FilePathSnake string `json:"file_path"`
 		FilePathCamel string `json:"filePath"`
@@ -52,16 +84,19 @@ func captureBaselineForCall(cwd, toolName string, input json.RawMessage, repoSna
 		// Nothing will be written. A baseline taken now is stale by the time
 		// the agent does write — the write's own pre-hook takes a fresh one —
 		// and resolving it costs git processes on every read the agent makes.
-		return
+		return nil, false
+	}
+	abs := func(fp string) string {
+		if !filepath.IsAbs(fp) && cwd != "" {
+			return filepath.Join(cwd, fp)
+		}
+		return fp
 	}
 	if paths := multiFileTargets(toolName, input); len(paths) > 0 {
 		for _, fp := range paths {
-			if !filepath.IsAbs(fp) && cwd != "" {
-				fp = filepath.Join(cwd, fp)
-			}
-			captureNamedFileBaseline(fp)
+			files = append(files, abs(fp))
 		}
-		return
+		return files, false
 	}
 	fp := firstNonEmpty(in.FilePathSnake, in.FilePathCamel, in.Path)
 	if fp == "" {
@@ -72,30 +107,9 @@ func captureBaselineForCall(cwd, toolName string, input json.RawMessage, repoSna
 		// first observation diffs against HEAD and claims the human's uncommitted
 		// lines too. apply_patch still falls back to HEAD at record time (paths
 		// live in the patch body): documented gap.
-		if !*repoSnapshotTaken {
-			*repoSnapshotTaken = true
-			// If this process is stopped before the snapshot is complete, the
-			// mark it leaves tells the post-hook not to trust the disk diff.
-			done := beginRepoSnapshot(cwd)
-			captureShellBaselines(cwd)
-			done()
-		}
-		return
+		return nil, true
 	}
-	if !filepath.IsAbs(fp) && cwd != "" {
-		fp = filepath.Join(cwd, fp)
-	}
-	captureNamedFileBaseline(fp)
-}
-
-// captureNamedFileBaseline is captureBaselineIfUntracked for the file a tool
-// call names, taken under a mark. If this process is stopped before the
-// baseline is written, the mark stays, and the post-hook that finds it does not
-// diff the file against HEAD (see baselineMissed).
-func captureNamedFileBaseline(absPath string) {
-	done := beginFileBaseline(absPath)
-	captureBaselineIfUntracked(absPath)
-	done()
+	return []string{abs(fp)}, false
 }
 
 // baselineMissed reports whether the pre-hook that was to take absPath's

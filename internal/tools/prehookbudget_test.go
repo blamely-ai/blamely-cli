@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -405,5 +406,63 @@ func TestFileBaselineMark_KeyedByResolvedPath(t *testing.T) {
 	}
 	if !fileBaselineIncomplete(resolved) {
 		t.Errorf("a mark taken through a link was not found under the resolved path")
+	}
+}
+
+// A pre-hook over several files can be stopped between two of them. The file it
+// never reached has no baseline, and must not look untouched to its post-hook:
+// every target is marked before the first baseline is taken.
+func TestMultiFileEdit_StoppedBetweenFiles_CreditsNobodyInTheRest(t *testing.T) {
+	isolateHome(t)
+	repo, one := gitRepoWithFile(t, "one.py", "committed1\n")
+	two := filepath.Join(repo, "two.py")
+	for _, abs := range []string{one, two} {
+		if err := os.WriteFile(abs, []byte("committed1\nhuman2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"cwd":       repo,
+		"tool_name": "multi_replace_string_in_file",
+		"tool_input": map[string]any{"replacements": []map[string]any{
+			{"filePath": one, "oldString": "human2", "newString": "human2\nai3"},
+			{"filePath": two, "oldString": "human2", "newString": "human2\nai3"},
+		}},
+	})
+
+	// The pre-hook marks both files, takes the first baseline, and is stopped.
+	env, err := parseHookEnvelope(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captures := markBaselineTargets(env)
+	if len(captures) != 2 {
+		t.Fatalf("want a capture per named file, got %d", len(captures))
+	}
+	captures[0]()
+
+	// The tool ran anyway and edited both.
+	for _, abs := range []string{one, two} {
+		if err := os.WriteFile(abs, []byte("committed1\nhuman2\nai3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(payload)); err != nil {
+		t.Fatalf("RecordCopilotFromStdin: %v", err)
+	}
+
+	// The file whose baseline was taken is attributed as usual.
+	got := authorsByLine(t, one)
+	if a := got[3]; a.Type != authorship.AI || a.Tool != "copilot" {
+		t.Errorf("one.py line 3 = %+v, want AI/copilot: its baseline was taken", a)
+	}
+	if a := got[2]; a.Type == authorship.AI {
+		t.Errorf("one.py line 2 = %+v, want Human", a)
+	}
+	// The file the pre-hook never reached credits nobody.
+	for ln, a := range authorsByLine(t, two) {
+		if a.Type == authorship.AI {
+			t.Errorf("two.py line %d = %+v: credited to the agent without a pre-edit baseline", ln, a)
+		}
 	}
 }
