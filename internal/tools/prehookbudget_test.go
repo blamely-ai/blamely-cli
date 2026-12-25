@@ -267,3 +267,143 @@ func TestCopilotReads_RunNoGit(t *testing.T) {
 		t.Errorf("reads ran git %d times:\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
+
+// editPayload is a VS Code Copilot replace_string_in_file hook payload.
+func editPayload(repo, abs, oldStr, newStr string) []byte {
+	return []byte(fmt.Sprintf(`{"cwd":%q,"tool_name":"replace_string_in_file","tool_input":{"filePath":%q,"oldString":%q,"newString":%q}}`,
+		repo, abs, oldStr, newStr))
+}
+
+// The budget can stop an edit tool's pre-hook too, before it has taken the
+// file's baseline. Recording the edit then would diff the file against HEAD
+// and credit the agent with the line the human had typed and not committed.
+// The post-hook credits nobody instead.
+func TestFileEdit_UnfinishedPreHook_CreditsNobody(t *testing.T) {
+	isolateHome(t)
+	repo, abs := gitRepoWithFile(t, "app.py", "committed1\ncommitted2\n")
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\nhuman3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pre-hook started on this file and was stopped before the baseline.
+	beginFileBaseline(abs)
+
+	// The edit ran anyway.
+	if err := os.WriteFile(abs, []byte("ai0\ncommitted1\ncommitted2\nhuman3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(editPayload(repo, abs, "committed1", "ai0\ncommitted1"))); err != nil {
+		t.Fatalf("RecordCopilotFromStdin: %v", err)
+	}
+	for ln, a := range authorsByLine(t, abs) {
+		if a.Type == authorship.AI {
+			t.Errorf("line %d = %+v: credited to the agent without a pre-edit baseline", ln, a)
+		}
+	}
+
+	// The file as it stood became the baseline, so the NEXT edit, whose
+	// pre-hook does finish, is credited with exactly what it writes.
+	next := editPayload(repo, abs, "human3", "human3\nai5")
+	if err := CaptureBaselineFromStdin(bytes.NewReader(next)); err != nil {
+		t.Fatal(err)
+	}
+	if fileBaselineIncomplete(abs) {
+		t.Fatalf("a pre-hook that finished left its mark behind")
+	}
+	if err := os.WriteFile(abs, []byte("ai0\ncommitted1\ncommitted2\nhuman3\nai5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(next)); err != nil {
+		t.Fatalf("RecordCopilotFromStdin: %v", err)
+	}
+	got := authorsByLine(t, abs)
+	if a := got[5]; a.Type != authorship.AI || a.Tool != "copilot" {
+		t.Errorf("line 5 = %+v, want AI/copilot once the pre-hook finishes again", a)
+	}
+	for _, ln := range []int{1, 4} {
+		if a := got[ln]; a.Type == authorship.AI {
+			t.Errorf("line %d = %+v, want Human: it predates the complete baseline", ln, a)
+		}
+	}
+}
+
+// A file the working log already tracks has a baseline, but the pre-hook also
+// records what the human typed since the log was last written. Stopped before
+// that, the edit would be diffed from the stale state and claim those lines.
+func TestFileEdit_UnfinishedPreHook_TrackedFile(t *testing.T) {
+	isolateHome(t)
+	repo, abs := gitRepoWithFile(t, "app.py", "committed1\ncommitted2\n")
+
+	// A first edit, hooks intact: the file is tracked from here on.
+	first := editPayload(repo, abs, "committed2", "committed2\nai3")
+	if err := CaptureBaselineFromStdin(bytes.NewReader(first)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\nai3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(first)); err != nil {
+		t.Fatal(err)
+	}
+	if a := authorsByLine(t, abs)[3]; a.Type != authorship.AI {
+		t.Fatalf("line 3 = %+v, want AI: the setup edit was not recorded", a)
+	}
+
+	// The human types a line nobody records, then the agent edits again and
+	// its pre-hook is stopped.
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\nai3\nhuman4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beginFileBaseline(abs)
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\nai3\nhuman4\nai5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(editPayload(repo, abs, "human4", "human4\nai5"))); err != nil {
+		t.Fatal(err)
+	}
+	got := authorsByLine(t, abs)
+	if a := got[3]; a.Type != authorship.AI {
+		t.Errorf("line 3 = %+v, want AI: an earlier, recorded edit keeps its credit", a)
+	}
+	for _, ln := range []int{4, 5} {
+		if a := got[ln]; a.Type == authorship.AI {
+			t.Errorf("line %d = %+v, want Human: written while no baseline was taken", ln, a)
+		}
+	}
+}
+
+// Pre- and post-hook must agree on the mark of a file however each spells it:
+// the pre-hook may see the path before the file exists, or through a link.
+func TestFileBaselineMark_KeyedByResolvedPath(t *testing.T) {
+	isolateHome(t)
+	dir := t.TempDir()
+
+	notYet := filepath.Join(dir, "new.go")
+	beginFileBaseline(notYet)
+	if err := os.WriteFile(notYet, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !fileBaselineIncomplete(notYet) {
+		t.Errorf("a mark taken before the file existed was not found once it did")
+	}
+	if fileBaselineIncomplete(filepath.Join(dir, "other.go")) {
+		t.Errorf("a mark for one file was read as another's")
+	}
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	viaLink := filepath.Join(link, "seen.go")
+	if err := os.WriteFile(viaLink, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beginFileBaseline(viaLink)
+	resolved, err := filepath.EvalSymlinks(viaLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fileBaselineIncomplete(resolved) {
+		t.Errorf("a mark taken through a link was not found under the resolved path")
+	}
+}

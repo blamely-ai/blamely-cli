@@ -59,7 +59,7 @@ func captureBaselineForCall(cwd, toolName string, input json.RawMessage, repoSna
 			if !filepath.IsAbs(fp) && cwd != "" {
 				fp = filepath.Join(cwd, fp)
 			}
-			captureBaselineIfUntracked(fp)
+			captureNamedFileBaseline(fp)
 		}
 		return
 	}
@@ -85,7 +85,31 @@ func captureBaselineForCall(cwd, toolName string, input json.RawMessage, repoSna
 	if !filepath.IsAbs(fp) && cwd != "" {
 		fp = filepath.Join(cwd, fp)
 	}
-	captureBaselineIfUntracked(fp)
+	captureNamedFileBaseline(fp)
+}
+
+// captureNamedFileBaseline is captureBaselineIfUntracked for the file a tool
+// call names, taken under a mark. If this process is stopped before the
+// baseline is written, the mark stays, and the post-hook that finds it does not
+// diff the file against HEAD (see baselineMissed).
+func captureNamedFileBaseline(absPath string) {
+	done := beginFileBaseline(absPath)
+	captureBaselineIfUntracked(absPath)
+	done()
+}
+
+// baselineMissed reports whether the pre-hook that was to take absPath's
+// baseline started and did not finish. It then does that pre-hook's work after
+// the fact: the file as it stands, the agent's edit included, becomes what the
+// working log knows, all of it Human. Recording the edit instead would diff an
+// untracked file against HEAD, or a tracked one against its last recorded
+// state, and credit the agent with every line the human wrote in between.
+func baselineMissed(absPath string) bool {
+	if !fileBaselineIncomplete(absPath) {
+		return false
+	}
+	captureBaselineIfUntracked(absPath)
+	return true
 }
 
 // readOnlyToolNames are agent tools that name a file or directory but never
@@ -313,7 +337,11 @@ func captureAuthorship(repoPath, rel, tool, genType, model string) {
 	if !authorship.Enabled() || repoPath == "" || rel == "" {
 		return
 	}
-	_, _ = authorship.RecordEdit(filepath.Join(repoPath, rel), captureAuthor(tool, genType, model))
+	abs := filepath.Join(repoPath, rel)
+	if baselineMissed(abs) {
+		return
+	}
+	_, _ = authorship.RecordEdit(abs, captureAuthor(tool, genType, model))
 }
 
 // captureShellWrite is captureAuthorship for a shell command's write, and also
@@ -340,8 +368,13 @@ func captureAuthorshipAt(loc gitutil.Location, absPath, repoPath, rel, tool, gen
 	if !authorship.Enabled() || repoPath == "" || rel == "" {
 		return
 	}
+	// Asked once, here: the answer consumes the mark, so the fallback below must
+	// not go through captureAuthorship and ask again.
+	if baselineMissed(absPath) {
+		return
+	}
 	if loc.Toplevel == "" || loc.RepoID != repoPath || filepath.Clean(loc.Toplevel) != filepath.Clean(repoPath) {
-		captureAuthorship(repoPath, rel, tool, genType, model)
+		_, _ = authorship.RecordEdit(filepath.Join(repoPath, rel), captureAuthor(tool, genType, model))
 		return
 	}
 	ctx, ok := authorship.ContextAt(loc, absPath)

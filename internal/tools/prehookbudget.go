@@ -153,3 +153,43 @@ func repoSnapshotIncomplete(cwd string) bool {
 	}
 	return incomplete
 }
+
+// ---------------------------------------------------------------------------
+// The same mark for a tool that names its file.
+//
+// An edit tool's pre-hook takes the baseline of one file. Stopped before that,
+// it leaves the post-hook in the position described above: the edit would be
+// diffed against HEAD. The mark is keyed by the file instead of the cwd, so one
+// unfinished pre-hook does not cost a parallel edit of another file its credit.
+// ---------------------------------------------------------------------------
+
+// fileMarkKey spells absPath the same way for the pre-hook, which may see it
+// before the file exists, and the post-hook, which is handed a resolved path.
+func fileMarkKey(absPath string) string {
+	if r, err := filepath.EvalSymlinks(absPath); err == nil {
+		return r
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(absPath)); err == nil {
+		return filepath.Join(dir, filepath.Base(absPath))
+	}
+	return filepath.Clean(absPath)
+}
+
+// beginFileBaseline marks the baseline of absPath as being taken and returns
+// the func that clears the mark.
+func beginFileBaseline(absPath string) (done func()) {
+	if absPath == "" {
+		return func() {}
+	}
+	return beginRepoSnapshot(fileMarkKey(absPath))
+}
+
+// fileBaselineIncomplete reports whether a pre-hook started taking absPath's
+// baseline and did not finish. Marks age and are consumed as in
+// repoSnapshotIncomplete.
+func fileBaselineIncomplete(absPath string) bool {
+	if absPath == "" {
+		return false
+	}
+	return repoSnapshotIncomplete(fileMarkKey(absPath))
+}
