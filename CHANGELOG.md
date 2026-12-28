@@ -2,6 +2,14 @@
 
 Notable changes to the **Blamely CLI** follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Blamely no longer holds up Copilot's tool calls on a slow machine.** Before every Copilot tool call Blamely runs a short check, and Copilot waits for it. For a search, a terminal command, or any tool Blamely did not know, that check started about four git processes for each file you had changed: 26 for six files. On a machine where security software slows down every process start, it ran for minutes and could outlast the time Copilot allows a hook, before every single step. Now a search or a read-only terminal command (`git status`, `git diff`, `ls`) starts no git process at all, any other call starts three however many files have changed, and the check stops after 20 seconds and lets the tool go ahead. The check after the tool call is lighter in the same way. The same applies to Codex and Gemini.
+- **A check that could not finish no longer costs you your own lines.** When the check before a terminal command or an edit is cut short, Blamely cannot tell what the assistant wrote from what you had already changed. It now counts those lines as yours instead of crediting all of them to the assistant.
+- **`blamely doctor` no longer lists Copilot's search tools as unrecognised.** In VS Code, searches such as `grep_search` and `file_search` were counted as tool calls "in an unrecognised shape", hundreds of them in a normal session. They are recognised as tools that only read.
+
 ## [1.8.8] - 2026-12-21
 
 ### Fixed
