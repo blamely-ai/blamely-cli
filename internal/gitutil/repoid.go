@@ -102,6 +102,9 @@ type Location struct {
 	Prefix      string
 	PrefixDir   string
 	PrefixKnown bool
+	// GitDir is the checkout-local git directory, as GitDir(Toplevel) returns
+	// it. "" when the combined call failed; GitDir then asks git itself.
+	GitDir string
 }
 
 // Locate resolves RepoID, Toplevel and HeadSHA for p with ONE git process
@@ -114,17 +117,25 @@ func Locate(p string) Location {
 	p, dir := locateDir(p)
 	// --show-prefix sits before HEAD so its output at the top level (an empty
 	// line) is never the trailing line TrimSpace would swallow.
+	// --absolute-git-dir rides along so the working-log store, which lives in
+	// the git dir, needs no process of its own (see GitDir).
 	out, err := procattr.Hide(exec.Command("git", "-C", dir, "rev-parse",
-		"--path-format=absolute", "--git-common-dir", "--show-toplevel", "--show-prefix", "HEAD")).Output()
+		"--path-format=absolute", "--git-common-dir", "--show-toplevel", "--absolute-git-dir", "--show-prefix", "HEAD")).Output()
 	if err == nil {
-		if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); len(lines) == 4 {
+		if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); len(lines) == 5 {
 			id, ok := repoIDFromCommonDir(strings.TrimSpace(lines[0]))
 			top := strings.TrimSpace(lines[1])
-			prefix := strings.TrimSpace(lines[2])
-			head := strings.TrimSpace(lines[3])
+			gitDir := strings.TrimSpace(lines[2])
+			prefix := strings.TrimSpace(lines[3])
+			head := strings.TrimSpace(lines[4])
 			if ok && top != "" && head != "" {
-				return Location{RepoID: id, Toplevel: toplevelFromOutput(top), HeadSHA: head,
+				loc := Location{RepoID: id, Toplevel: toplevelFromOutput(top), HeadSHA: head,
 					Prefix: prefix, PrefixDir: dir, PrefixKnown: true}
+				if gitDir != "" {
+					loc.GitDir = filepath.Clean(gitDir)
+					memoStore(&memoGitDir, loc.Toplevel, loc.GitDir)
+				}
+				return loc
 			}
 		}
 	}
@@ -158,10 +169,18 @@ func locateDir(p string) (resolved, dir string) {
 // different for each linked worktree; .git may be a file rather than a directory.
 // git prints the path with forward slashes on Windows too; Clean converts it to
 // the native form the rest of this package returns.
+//
+// In a process that called Memoize the answer is remembered per root, and a
+// Locate of that work tree has usually supplied it already.
 func GitDir(root string) string {
+	if dir, ok := memoLoad(&memoGitDir, root); ok {
+		return dir
+	}
+	dir := filepath.Join(root, ".git")
 	out, err := Output(root, "rev-parse", "--absolute-git-dir")
 	if err == nil && strings.TrimSpace(string(out)) != "" {
-		return filepath.Clean(strings.TrimSpace(string(out)))
+		dir = filepath.Clean(strings.TrimSpace(string(out)))
 	}
-	return filepath.Join(root, ".git")
+	memoStore(&memoGitDir, root, dir)
+	return dir
 }

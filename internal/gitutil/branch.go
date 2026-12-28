@@ -12,13 +12,19 @@ import (
 // BranchName returns the short name of the currently checked-out branch for the
 // repo containing `p` (e.g. "main", "feature/x"). Returns "" if HEAD is detached
 // or git fails — callers treat "" as "no branch" (a detached/unknown session).
+//
+// In a process that called Memoize the answer is remembered per directory.
 func BranchName(p string) string {
 	dir := repoDir(p)
-	out, err := procattr.Hide(exec.Command("git", "-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD")).Output()
-	if err != nil {
-		return "" // detached HEAD or not a repo
+	if name, ok := memoLoad(&memoBranch, dir); ok {
+		return name
 	}
-	return strings.TrimSpace(string(out))
+	name := "" // detached HEAD or not a repo
+	if out, err := procattr.Hide(exec.Command("git", "-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD")).Output(); err == nil {
+		name = strings.TrimSpace(string(out))
+	}
+	memoStore(&memoBranch, dir, name)
+	return name
 }
 
 // DefaultBranch returns the repository's default branch name (the branch

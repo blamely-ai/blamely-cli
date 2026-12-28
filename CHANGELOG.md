@@ -4,16 +4,11 @@ Notable changes to the **Blamely CLI** follow [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
-### Added
-
-- **The Windows setup works without an internet connection.** The setup file now includes the VS Code and JetBrains plugins and installs them from there, instead of downloading them. For other offline installs, `blamely install --plugins-dir <folder>` does the same with a folder that holds `blamely.vsix` and `blamely-intellij.zip`.
-
 ### Fixed
 
-- **Reinstalling offline no longer removes the VS Code extension.** `blamely install` removed the existing extension before installing the new one, so when the download failed you were left with none. It now keeps the one you have.
-- **The Windows setup no longer waits forever when a JetBrains IDE is open.** It could stop at a hidden question asking you to close the IDE. It now finishes without asking. Close your JetBrains IDEs before running the setup: Windows can keep the files of an open IDE locked, and its plugin is then not updated. If that happens, close the IDE and run the setup again.
-- **An open JetBrains IDE no longer ends up with a broken plugin.** When Windows kept some of the plugin's files locked, `blamely install` could delete the rest of the plugin, or leave the old and new versions mixed together and report success. The plugin is now replaced completely or not at all: if it can't be replaced, the version you have keeps working, and the report asks you to close the IDE and run the install again.
-- **JetBrains IDEs older than 2023.2 are left alone.** The plugin needs 2023.2 or newer, but `blamely install` put it into older IDEs too and reported success. It now leaves such an IDE unchanged and says so in the report.
+- **Blamely no longer holds up Copilot's tool calls on a slow machine.** Before every Copilot tool call Blamely runs a short check, and Copilot waits for it. For a search, a terminal command, or any tool Blamely did not know, that check started about four git processes for each file you had changed: 26 for six files. On a machine where security software slows down every process start, it ran for minutes and could outlast the time Copilot allows a hook, before every single step. Now a search or a read-only terminal command (`git status`, `git diff`, `ls`) starts no git process at all, any other call starts three however many files have changed, and the check stops after 20 seconds and lets the tool go ahead. The check after the tool call is lighter in the same way. The same applies to Codex and Gemini.
+- **A check that could not finish no longer costs you your own lines.** When the check before a terminal command or an edit is cut short, Blamely cannot tell what the assistant wrote from what you had already changed. It now counts those lines as yours instead of crediting all of them to the assistant.
+- **`blamely doctor` no longer lists Copilot's search tools as unrecognised.** In VS Code, searches such as `grep_search` and `file_search` were counted as tool calls "in an unrecognised shape", hundreds of them in a normal session. They are recognised as tools that only read.
 
 ## [1.8.8] - 2026-12-21
 
