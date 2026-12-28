@@ -48,11 +48,18 @@ func RecordGeminiFromStdin(r io.Reader) error {
 		}
 		switch p.ToolName {
 		case "run_shell_command", "shell", "Shell":
+			command := shellCommandFromInput(p.ToolInput)
+			if isReadOnlyToolCall(p.ToolName, command) {
+				// The pre-hook took no baseline for a command that only reads
+				// (baselineTargets), so the disk as it stands says nothing about
+				// this command: whatever is uncommitted in it is the human's.
+				return nil
+			}
 			// run_shell_command both WRITES and deletes: a script, a heredoc or a
 			// formatter run through it produces no edit range at all, so without the
 			// write half everything Gemini authors through the shell commits as
 			// Human. recordShellWrites covers both (deletions first).
-			return recordShellWrites(p.Cwd, shellCommandFromInput(p.ToolInput), shellWriteOpts{
+			return recordShellWrites(p.Cwd, command, shellWriteOpts{
 				Tool:           "gemini",
 				GenType:        gt,
 				SessionID:      p.SessionID,

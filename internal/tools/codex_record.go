@@ -63,6 +63,12 @@ func RecordCodexFromStdin(r io.Reader) error {
 		name := strings.ToLower(p.ToolName)
 		if len(deletedViaPatch) == 0 && (looksLikePatch(name) || codexShellNames[name]) {
 			cmd := shellCommandFromInput(p.ToolInput)
+			if isReadOnlyToolCall(name, cmd) {
+				// The pre-hook took no baseline for a command that only reads
+				// (baselineTargets), so the disk as it stands says nothing about
+				// this command: whatever is uncommitted in it is the human's.
+				return nil
+			}
 			if codexShellNames[name] {
 				// A real shell command also WRITES: a script, a heredoc or a formatter
 				// run through it produces no edit range at all, so without the write
