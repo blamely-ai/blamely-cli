@@ -113,6 +113,14 @@ func recordShellWritesIn(root, command string, o shellWriteOpts) error {
 		// credits a Human line whose content an AI edit recorded, hands the agent
 		// every uncommitted line the human wrote in that file, and the suggested
 		// count claims the whole file.
+		//
+		// A file whose own pre-hook started and did not finish has no "before"
+		// either (a tool that names its file but not, readably, its content
+		// lands here). baselineMissed then takes the file as it stands for the
+		// baseline and nobody is credited, as in BaselineIncomplete above.
+		if baselineMissed(filepath.Join(root, payload.FilePath)) {
+			continue
+		}
 		if added, ok := captureShellWrite(root, payload.FilePath, o.Tool, o.GenType, payload.Model); ok {
 			keepPayloadLines(&payload, added)
 			if len(payload.Lines) == 0 {

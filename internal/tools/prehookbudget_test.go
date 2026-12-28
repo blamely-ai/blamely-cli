@@ -466,3 +466,88 @@ func TestMultiFileEdit_StoppedBetweenFiles_CreditsNobodyInTheRest(t *testing.T) 
 		}
 	}
 }
+
+// A tool this version does not know can still name its file (filePath) while
+// carrying the content in a field we cannot read. Its pre-hook marks the file,
+// not the cwd; its post-hook finds no edit range and observes the disk. Stopped
+// before the baseline, that observation would diff the file against HEAD and
+// credit the agent with the line the human had typed and not committed.
+func TestUnknownTool_UnfinishedPreHook_CreditsNobody(t *testing.T) {
+	isolateHome(t)
+	repo, abs := gitRepoWithFile(t, "app.py", "committed1\ncommitted2\ncommitted3\n")
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\ncommitted3\nhuman4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payloadFor := func(code string) []byte {
+		b, _ := json.Marshal(map[string]any{
+			"cwd":        repo,
+			"tool_name":  "write_code_block",
+			"tool_input": map[string]any{"filePath": abs, "newCode": code},
+		})
+		return b
+	}
+	payload := payloadFor("ai5")
+
+	// The pre-hook marks the file and is stopped before the baseline.
+	env, err := parseHookEnvelope(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if captures := markBaselineTargets(env); len(captures) != 1 {
+		t.Fatalf("want one capture for the named file, got %d", len(captures))
+	}
+	if !fileBaselineIncomplete(abs) || repoSnapshotIncomplete(repo) {
+		t.Fatalf("want the mark on the file and not on the cwd")
+	}
+	// The pre-hook spent its whole budget, so the mark is that old by now.
+	dir, err := snapshotMarkDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marks, _ := filepath.Glob(filepath.Join(dir, snapshotMarkPrefix(fileMarkKey(abs))+"*"))
+	if len(marks) != 1 {
+		t.Fatalf("want one mark, got %v", marks)
+	}
+	spent := time.Now().Add(-PreHookBudget())
+	if err := os.Chtimes(marks[0], spent, spent); err != nil {
+		t.Fatal(err)
+	}
+
+	// The tool ran anyway.
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\ncommitted3\nhuman4\nai5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(payload)); err != nil {
+		t.Fatalf("RecordCopilotFromStdin: %v", err)
+	}
+	for ln, a := range authorsByLine(t, abs) {
+		if a.Type == authorship.AI {
+			t.Errorf("line %d = %+v: credited to the agent without a pre-edit baseline", ln, a)
+		}
+	}
+	if fileBaselineIncomplete(abs) {
+		t.Errorf("the post-hook left the file's mark behind")
+	}
+
+	// The file as it stood became the baseline, so the NEXT call, whose
+	// pre-hook does finish, is credited with exactly what it writes.
+	next := payloadFor("ai6")
+	if err := CaptureBaselineFromStdin(bytes.NewReader(next)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte("committed1\ncommitted2\ncommitted3\nhuman4\nai5\nai6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordCopilotFromStdin(bytes.NewReader(next)); err != nil {
+		t.Fatalf("RecordCopilotFromStdin: %v", err)
+	}
+	got := authorsByLine(t, abs)
+	if a := got[6]; a.Type != authorship.AI || a.Tool != "copilot" {
+		t.Errorf("line 6 = %+v, want AI/copilot once the pre-hook finishes again", a)
+	}
+	for _, ln := range []int{4, 5} {
+		if a := got[ln]; a.Type == authorship.AI {
+			t.Errorf("line %d = %+v, want Human: it predates the complete baseline", ln, a)
+		}
+	}
+}
