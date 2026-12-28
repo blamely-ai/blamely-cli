@@ -11,7 +11,8 @@ Notable changes to the **Blamely CLI** follow [Keep a Changelog](https://keepach
 ### Fixed
 
 - **Reinstalling offline no longer removes the VS Code extension.** `blamely install` removed the existing extension before installing the new one, so when the download failed you were left with none. It now keeps the one you have.
-- **The Windows setup no longer waits forever when a JetBrains IDE is open.** It could stop at a hidden question asking you to close the IDE. It now finishes and lists that IDE as failed in the installation details; close the IDE and run the setup again.
+- **The Windows setup no longer waits forever when a JetBrains IDE is open.** It could stop at a hidden question asking you to close the IDE. It now finishes without asking. Close your JetBrains IDEs before running the setup: Windows can keep the files of an open IDE locked, and its plugin may then be updated only partly. If that happens, close the IDE and run the setup again.
+- **JetBrains IDEs older than 2023.2 are left alone.** The plugin needs 2023.2 or newer, but `blamely install` put it into older IDEs too and reported success. It now leaves such an IDE unchanged and says so in the report.
 
 ## [1.8.8] - 2026-12-21
 

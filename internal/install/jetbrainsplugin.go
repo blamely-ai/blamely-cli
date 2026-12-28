@@ -3,7 +3,9 @@ package install
 import (
 	"archive/zip"
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -169,12 +172,19 @@ func InstallJetBrainsPluginFromZip(zipPath string, prompt bool) []JetBrainsPlugi
 	if err != nil || len(ides) == 0 {
 		return nil
 	}
+	since := pluginSinceBuild(zipPath)
 	results := make([]JetBrainsPluginResult, 0, len(ides))
 	for _, ide := range ides {
 		if !jetbrainsIDELabels[ide.Label] {
 			continue
 		}
 		r := JetBrainsPluginResult{Label: ide.Label, PluginsDir: ide.PluginsDir}
+		// Before touching anything: an IDE too old for this package keeps what it has.
+		if !buildAtLeast(ide.BuildNumber, since) {
+			r.Err = errIDETooOld(ide.BuildNumber, since)
+			results = append(results, r)
+			continue
+		}
 		alreadyPresent := hasJetBrainsPlugin(ide.PluginsDir)
 		if alreadyPresent {
 			_ = removeJetBrainsPlugin(ide.PluginsDir)
@@ -350,14 +360,15 @@ func findFilesUpTo(root, name string, maxDepth int) []string {
 // response we need: https://plugins.jetbrains.com/api/plugins/<id>/updates?build=<build>
 type marketplaceUpdate struct {
 	Version string `json:"version"`
-	File    string `json:"file"` // relative path, e.g. "31746/1046753/Blamely-intellij-1.0.0.zip"
+	File    string `json:"file"`  // relative path, e.g. "31746/1046753/Blamely-intellij-1.0.0.zip"
+	Since   string `json:"since"` // lowest supported IDE build, e.g. "232.8660"
 }
 
 // compatiblePluginFile asks the marketplace for an update of the Blamely
 // plugin compatible with the given IDE build (e.g. "IU-261.22158.277"),
 // returning the relative file path used to build the download URL. The API
-// returns updates newest-first; the first entry is what the IDE's own plugin
-// browser would offer.
+// returns updates newest-first. It does NOT filter by the build we send, so
+// newestCompatible does.
 func compatiblePluginFile(buildNumber string) (string, error) {
 	url := fmt.Sprintf("https://plugins.jetbrains.com/api/plugins/%d/updates?build=%s",
 		blamelyJetBrainsPluginID, buildNumber)
@@ -374,12 +385,108 @@ func compatiblePluginFile(buildNumber string) (string, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&updates); err != nil {
 		return "", fmt.Errorf("decode marketplace response: %w", err)
 	}
+	return newestCompatible(updates, buildNumber)
+}
+
+// newestCompatible picks the first (newest) update that supports buildNumber.
+func newestCompatible(updates []marketplaceUpdate, buildNumber string) (string, error) {
+	since := ""
 	for _, u := range updates {
-		if u.File != "" {
+		if u.File == "" {
+			continue
+		}
+		if buildAtLeast(buildNumber, u.Since) {
 			return u.File, nil
 		}
+		if since == "" {
+			since = u.Since
+		}
+	}
+	if since != "" {
+		return "", errIDETooOld(buildNumber, since)
 	}
 	return "", fmt.Errorf("no plugin build compatible with %s", buildNumber)
+}
+
+func errIDETooOld(build, since string) error {
+	return fmt.Errorf("this IDE (build %s) is too old for the plugin, which needs build %s or newer — update the IDE", build, since)
+}
+
+// buildAtLeast reports whether an IDE build ("GO-231.9423.9") is at or above a
+// plugin's since-build ("232.8660"). Anything it can't parse counts as compatible:
+// a format we don't know must not block an install that would have worked.
+func buildAtLeast(build, since string) bool {
+	if i := strings.LastIndex(build, "-"); i >= 0 {
+		build = build[i+1:] // drop the product code
+	}
+	b, s := strings.Split(build, "."), strings.Split(since, ".")
+	for i, part := range s {
+		want, err := strconv.Atoi(part)
+		if err != nil {
+			return true
+		}
+		have := 0
+		if i < len(b) {
+			if have, err = strconv.Atoi(b[i]); err != nil {
+				return true
+			}
+		}
+		if have != want {
+			return have > want
+		}
+	}
+	return true
+}
+
+// pluginSinceBuild reads the since-build a plugin package declares, from the
+// META-INF/plugin.xml inside one of its lib/*.jar files. "" if it can't be read.
+func pluginSinceBuild(zipPath string) string {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return ""
+	}
+	defer r.Close()
+	for _, f := range r.File {
+		if !strings.HasSuffix(f.Name, ".jar") {
+			continue
+		}
+		data, err := readZipEntry(f)
+		if err != nil {
+			continue
+		}
+		jar, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			continue
+		}
+		for _, e := range jar.File {
+			if e.Name != "META-INF/plugin.xml" {
+				continue
+			}
+			data, err := readZipEntry(e)
+			if err != nil {
+				return ""
+			}
+			var manifest struct {
+				IdeaVersion struct {
+					SinceBuild string `xml:"since-build,attr"`
+				} `xml:"idea-version"`
+			}
+			if xml.Unmarshal(data, &manifest) != nil {
+				return ""
+			}
+			return manifest.IdeaVersion.SinceBuild
+		}
+	}
+	return ""
+}
+
+func readZipEntry(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, 100<<20))
 }
 
 // downloadPluginZip fetches the plugin distribution zip into a temp file and

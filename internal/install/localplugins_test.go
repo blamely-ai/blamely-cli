@@ -2,6 +2,7 @@ package install
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -96,7 +97,9 @@ func TestInstallEditorExtensionsOfflineKeepsExisting(t *testing.T) {
 	}
 }
 
-func TestInstallJetBrainsPluginFromLocalZip(t *testing.T) {
+// fakeGoLand sets up one detected JetBrains IDE and returns its plugins dir.
+func fakeGoLand(t *testing.T, build string) string {
+	t.Helper()
 	home := fakeHomeDir(t)
 	t.Setenv("LOCALAPPDATA", filepath.Join(home, "local"))
 	t.Setenv("APPDATA", filepath.Join(home, "roaming"))
@@ -120,29 +123,104 @@ func TestInstallJetBrainsPluginFromLocalZip(t *testing.T) {
 		}
 	}
 	info, _ := json.Marshal(productInfo{Name: "GoLand", ProductCode: "GO",
-		DataDirectoryName: "BlamelyTestGoLand", BuildNumber: "261.1"})
+		DataDirectoryName: "BlamelyTestGoLand", BuildNumber: build})
 	if err := os.WriteFile(filepath.Join(infoDir, "product-info.json"), info, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return filepath.Join(configDir, "plugins")
+}
 
-	zipPath := filepath.Join(t.TempDir(), localJetBrainsZipName)
-	f, err := os.Create(zipPath)
-	if err != nil {
+// zipOf returns a zip archive holding the given files.
+func zipOf(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	zw := zip.NewWriter(f)
-	if _, err := zw.Create("Blamely-intellij/lib/plugin.jar"); err != nil {
-		t.Fatal(err)
-	}
-	if err := errors.Join(zw.Close(), f.Close()); err != nil {
-		t.Fatal(err)
-	}
+	return buf.Bytes()
+}
 
-	res := InstallJetBrainsPluginFromZip(zipPath, false)
+// fakePluginZip writes a plugin package shaped like the real one.
+func fakePluginZip(t *testing.T, since string) string {
+	t.Helper()
+	jar := zipOf(t, map[string]string{"META-INF/plugin.xml": `<idea-plugin><idea-version since-build="` + since + `"/></idea-plugin>`})
+	p := filepath.Join(t.TempDir(), localJetBrainsZipName)
+	if err := os.WriteFile(p, zipOf(t, map[string]string{"Blamely-intellij/lib/plugin.jar": string(jar)}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestInstallJetBrainsPluginFromLocalZip(t *testing.T) {
+	pluginsDir := fakeGoLand(t, "261.1")
+	res := InstallJetBrainsPluginFromZip(fakePluginZip(t, "232.8660"), false)
 	if len(res) != 1 || res[0].Err != nil || !res[0].Installed {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	if !fileExists(filepath.Join(configDir, "plugins", "Blamely-intellij", "lib", "plugin.jar")) {
+	if !fileExists(filepath.Join(pluginsDir, "Blamely-intellij", "lib", "plugin.jar")) {
 		t.Error("plugin not extracted into the IDE's plugins dir")
+	}
+}
+
+func TestInstallJetBrainsPluginSkipsTooOldIDE(t *testing.T) {
+	pluginsDir := fakeGoLand(t, "231.9423.9")
+	existing := filepath.Join(pluginsDir, "Blamely-intellij", "lib", "old.jar")
+	if err := os.MkdirAll(filepath.Dir(existing), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(existing, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := InstallJetBrainsPluginFromZip(fakePluginZip(t, "232.8660"), false)
+	if len(res) != 1 || res[0].Err == nil || res[0].Installed || res[0].Updated {
+		t.Fatalf("an IDE below since-build must be reported, not installed into: %+v", res)
+	}
+	if !fileExists(existing) {
+		t.Error("the plugin already in the old IDE must be left alone")
+	}
+}
+
+func TestBuildAtLeast(t *testing.T) {
+	for _, c := range []struct {
+		build, since string
+		want         bool
+	}{
+		{"GO-231.9423.9", "232.8660", false},
+		{"IU-232.8659.9", "232.8660", false},
+		{"IU-232.8660", "232.8660", true},
+		{"IU-232.8660.185", "232.8660", true},
+		{"IU-261.1", "232.8660", true},
+		{"IU-232", "232.8660", false},
+		{"IU-261.1", "", true},
+		{"weird", "232.8660", true},
+	} {
+		if got := buildAtLeast(c.build, c.since); got != c.want {
+			t.Errorf("buildAtLeast(%q, %q) = %v, want %v", c.build, c.since, got, c.want)
+		}
+	}
+}
+
+// The marketplace API returns every update whatever build it is asked about.
+func TestNewestCompatible(t *testing.T) {
+	updates := []marketplaceUpdate{{File: "new.zip", Since: "232.8660"}, {File: "old.zip", Since: "223"}}
+	if got, err := newestCompatible(updates, "GO-261.1"); got != "new.zip" || err != nil {
+		t.Errorf("current IDE: got %q, %v", got, err)
+	}
+	if got, err := newestCompatible(updates, "GO-231.1"); got != "old.zip" || err != nil {
+		t.Errorf("older IDE should get the older update: got %q, %v", got, err)
+	}
+	if got, err := newestCompatible(updates, "GO-203.1"); err == nil {
+		t.Errorf("unsupported IDE: got %q, want an error", got)
 	}
 }
