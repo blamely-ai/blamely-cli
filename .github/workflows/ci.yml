@@ -48,3 +48,62 @@ jobs:
 
       - name: go test
         run: go test ./...
+
+  # Compiles the Windows setup.exe on every PR, so a broken blamely.iss shows up
+  # here instead of on release day, and keeps it as a downloadable artifact to try
+  # on a real machine before merging. UNSIGNED and never published: release.yml
+  # builds the real one, with the plugins of the tag being released. Here they are
+  # the latest released ones, which is enough to exercise the packaging.
+  windows-setup:
+    name: windows setup.exe (unsigned)
+    runs-on: windows-latest
+    env:
+      SQLITE_WIN_URL: 'https://www.sqlite.org/2025/sqlite-tools-win-x64-3500400.zip'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build binaries
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -e
+          go build -trimpath -ldflags="-s -w" -o dist/blamely.exe ./cmd/blamely
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/blamelyw.exe ./cmd/blamelyw
+
+      - name: Fetch sqlite3 and the released IDE plugins
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          curl -fsSL "$SQLITE_WIN_URL" -o sqlite-tools.zip
+          7z e -y sqlite-tools.zip -odist sqlite3.exe -r >/dev/null
+          gh release download latest --repo blamely-ai/blamely --dir dist \
+            --pattern blamely.vsix --pattern blamely-intellij.zip
+          ls -la dist
+
+      - name: Build setup.exe
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $dist = (Resolve-Path dist).Path
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=0.0.0" "/DArch=x64" `
+            "/DSourceDir=$dist" "/DSqlite=$dist\sqlite3.exe" `
+            "/DVsix=$dist\blamely.vsix" "/DJetBrainsZip=$dist\blamely-intellij.zip" `
+            "/Oout" "/Fblamely_windows_x64_setup_unsigned" `
+            packaging\windows\blamely.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blamely-windows-setup-unsigned
+          path: out/*.exe
+          if-no-files-found: error
+          retention-days: 7

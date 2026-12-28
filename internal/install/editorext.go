@@ -114,7 +114,11 @@ func (r EditorExtensionResult) AlreadyPresent() bool {
 // target regardless of outcome so the caller can render a single consistent
 // "Editors" group (found-and-installed / found-and-already-there / absent /
 // failed).
-func InstallEditorExtensions() []EditorExtensionResult {
+//
+// localVSIX, when non-empty, is a .vsix already on disk (shipped inside the
+// Windows setup.exe) that is installed instead of downloading one, so an offline
+// machine gets the extension too.
+func InstallEditorExtensions(localVSIX string) []EditorExtensionResult {
 	results := make([]EditorExtensionResult, 0, len(editorExtensionTargets))
 	// Resolve the install source ONCE. Prefer a .vsix downloaded from Open VSX —
 	// installing by path is registry-independent, so it works on VS Code proper
@@ -123,7 +127,9 @@ func InstallEditorExtensions() []EditorExtensionResult {
 	// registry id, which still resolves via the editor's own gallery on
 	// Cursor/Antigravity. Downloaded once and reused for every editor.
 	source := blamelyExtensionID
-	if vsix, err := downloadOpenVSXVSIX(); err == nil {
+	if localVSIX != "" {
+		source = localVSIX
+	} else if vsix, err := downloadVSIX(); err == nil {
 		source = vsix
 		defer os.Remove(vsix)
 	}
@@ -144,7 +150,11 @@ func InstallEditorExtensions() []EditorExtensionResult {
 		// version, or a downgrade), so the user stays on the stale build. Removing it
 		// first — mirroring the JetBrains path, which wipes the plugin dir before
 		// extracting — guarantees the install below always lands the downloaded build.
-		if wasPresent {
+		//
+		// Only with a .vsix in hand, though. On the registry-id fallback the install
+		// below needs the network that just failed us, so removing the extension first
+		// would leave an offline machine with none at all.
+		if wasPresent && source != blamelyExtensionID {
 			if exactID := installedExtensionID(cliPath, blamelyExtensionID); exactID != "" {
 				_ = procattr.Hide(exec.Command(cliPath, "--uninstall-extension", exactID)).Run()
 			}
@@ -162,6 +172,10 @@ func InstallEditorExtensions() []EditorExtensionResult {
 	}
 	return results
 }
+
+// downloadVSIX is downloadOpenVSXVSIX behind a var so tests can run without the
+// network.
+var downloadVSIX = downloadOpenVSXVSIX
 
 // downloadOpenVSXVSIX fetches the latest Blamely .vsix from Open VSX into a temp
 // file and returns its path; the caller removes it. Installing that file with

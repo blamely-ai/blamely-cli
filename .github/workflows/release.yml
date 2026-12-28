@@ -353,6 +353,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # The IDE plugins go INTO setup.exe so it works with no internet access.
+      # They are built by the vscode-plugin and intellij-plugin repos, whose own
+      # release workflows run on the same tag and upload to RELEASE_REPO — possibly
+      # after this job starts, hence the wait. Never fall back to an older plugin or
+      # to none: that would publish an installer that silently isn't offline-capable.
+      # If this times out, release the plugins for this tag and re-run the job.
+      - name: Fetch IDE plugins for this tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -e
+          mkdir -p plugins
+          for asset in "blamely-${TAG}.vsix" "blamely-intellij-${TAG}.zip"; do
+            for attempt in $(seq 1 60); do
+              if gh release download "$TAG" --repo "$RELEASE_REPO" \
+                   --pattern "$asset" --dir plugins --clobber; then
+                break
+              fi
+              if [ "$attempt" = 60 ]; then
+                echo "::error::$asset is not on the $TAG release of the release repo — publish the plugin for this tag, then re-run this job."
+                exit 1
+              fi
+              echo "waiting for $asset ($attempt/60)"
+              sleep 30
+            done
+            7z t "plugins/$asset" >/dev/null   # both are zip files; reject a truncated one
+          done
+          ls -la plugins
+
       - name: Build Windows installer
         shell: pwsh
         env:
@@ -369,9 +401,12 @@ jobs:
           # Absolute path: ISCC resolves relative {#SourceDir} against the .iss
           # script's directory (packaging\windows\), not the runner's workdir.
           $src = (Resolve-Path (Split-Path "${{ steps.bin.outputs.path }}")).Path
+          $vsix = (Resolve-Path "plugins\blamely-${{ steps.tag.outputs.tag }}.vsix").Path
+          $jetbrains = (Resolve-Path "plugins\blamely-intellij-${{ steps.tag.outputs.tag }}.zip").Path
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
             "/DAppVersion=${{ steps.tag.outputs.ver }}" "/DArch=${{ matrix.arch }}" `
             "/DSourceDir=$src" "/DSqlite=$sqlite" `
+            "/DVsix=$vsix" "/DJetBrainsZip=$jetbrains" `
             "/Oout" "/Fblamely_${{ steps.tag.outputs.tag }}_windows_${{ matrix.arch }}_setup" `
             packaging\windows\blamely.iss
 

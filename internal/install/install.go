@@ -39,6 +39,55 @@ func killRunningDaemon() {
 	killOtherDaemonProcesses()
 }
 
+// File names looked up in RunOptions.PluginsDir. They match the assets on the
+// rolling `latest` release, and packaging/windows/blamely.iss writes the same names.
+const (
+	localVSIXName         = "blamely.vsix"
+	localJetBrainsZipName = "blamely-intellij.zip"
+)
+
+// RunOptions tunes `blamely install`. The zero value is the end-user default.
+type RunOptions struct {
+	// SkipPlugins leaves the IDE plugins alone (CLI + hooks only).
+	SkipPlugins bool
+	// PluginsDir holds plugin packages to install instead of downloading them. A
+	// package missing from it is still downloaded.
+	PluginsDir string
+	// NonInteractive never prompts, even when stdin looks like a terminal.
+	NonInteractive bool
+}
+
+// localPlugins resolves the plugin packages present in dir, "" for each absent
+// one. A dir that doesn't exist is an error, so a mistyped path isn't silently
+// turned into a download.
+func localPlugins(dir string) (vsix, jetbrainsZip string, err error) {
+	if dir == "" {
+		return "", "", nil
+	}
+	// Absolute, because editor CLIs may resolve a relative path elsewhere.
+	if dir, err = filepath.Abs(dir); err != nil {
+		return "", "", err
+	}
+	if !dirExists(dir) {
+		return "", "", fmt.Errorf("plugins dir %q is not a directory", dir)
+	}
+	if p := filepath.Join(dir, localVSIXName); fileExists(p) {
+		vsix = p
+	}
+	if p := filepath.Join(dir, localJetBrainsZipName); fileExists(p) {
+		jetbrainsZip = p
+	}
+	return vsix, jetbrainsZip, nil
+}
+
+// pluginSource names where a plugin came from, for the install report.
+func pluginSource(localPath string) string {
+	if localPath != "" {
+		return "bundled package"
+	}
+	return "marketplace"
+}
+
 // Run is the orchestrator behind `blamely install`. It:
 //  1. Detects which AI tools are present on the machine.
 //  2. Resolves the absolute path of the running blamely binary.
@@ -50,13 +99,18 @@ func killRunningDaemon() {
 //  5. Registers the daemon under launchd / systemd --user / Scheduled Tasks.
 //  6. Persists a state.json so `uninstall` can fully reverse the install.
 //
-// installPlugins gates step 3.5: downloading/installing the VS Code-family and
+// opts.SkipPlugins gates step 3.5: downloading/installing the VS Code-family and
 // JetBrains IDE plugins from their marketplaces. Local dev installs default to
 // skipping this (rebuilding from source already exercises the plugin code, and
 // re-downloading the marketplace build on every `install.sh` run is wasteful
 // and can clobber a sideloaded dev build); the distributed installers and
-// release pipeline always pass true so end users get the full experience.
-func Run(installPlugins bool) error {
+// release pipeline never set it, so end users get the full experience.
+func Run(opts RunOptions) error {
+	localVSIX, localJetBrainsZip, err := localPlugins(opts.PluginsDir)
+	if err != nil {
+		return err
+	}
+
 	srcBinPath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate blamely binary: %w", err)
@@ -232,26 +286,26 @@ func Run(installPlugins bool) error {
 	// Separate from Hooks because these come from an external marketplace
 	// (VS Code Marketplace / Open VSX) rather than a config-file merge.
 	//
-	// Skippable via installPlugins=false (local dev installs default to this —
+	// Skippable via opts.SkipPlugins (local dev installs default to this —
 	// see the doc comment on Run): downloading marketplace builds is slow and
 	// can overwrite a sideloaded dev build of the plugin under test.
 	section("Editors")
-	if !installPlugins {
+	if opts.SkipPlugins {
 		info("Editors", "skipped (--skip-plugins)")
 		info("JetBrains IDEs", "skipped (--skip-plugins)")
 	} else {
 		var editorLabelsInstalled []string
-		for _, r := range InstallEditorExtensions() {
+		for _, r := range InstallEditorExtensions(localVSIX) {
 			switch {
 			case r.Err != nil:
 				fail(r.Label, r.Err.Error())
 			case r.CLIPath == "":
 				info(r.Label, "not detected — skipped")
 			case r.Installed:
-				ok(r.Label, "extension installed from marketplace · "+blamelyExtensionID)
+				ok(r.Label, "extension installed from "+pluginSource(localVSIX)+" · "+blamelyExtensionID)
 				editorLabelsInstalled = append(editorLabelsInstalled, r.Label)
 			case r.Updated:
-				ok(r.Label, "extension reinstalled to latest · "+blamelyExtensionID)
+				ok(r.Label, "extension reinstalled from "+pluginSource(localVSIX)+" · "+blamelyExtensionID)
 				// Track it too: uninstall must be able to remove an extension we
 				// force-reinstalled, not just one we first-installed.
 				editorLabelsInstalled = append(editorLabelsInstalled, r.Label)
@@ -265,7 +319,14 @@ func Run(installPlugins bool) error {
 		// extension-install flow the way Code-OSS forks do, so we go straight to
 		// the JetBrains Marketplace: download a build-compatible plugin zip and
 		// unzip it into the IDE's plugins directory.
-		jetResults := InstallJetBrainsPlugins()
+		// A bundled zip skips the marketplace; it declares no upper build limit, so
+		// one package covers every supported IDE version.
+		var jetResults []JetBrainsPluginResult
+		if localJetBrainsZip != "" {
+			jetResults = InstallJetBrainsPluginFromZip(localJetBrainsZip, !opts.NonInteractive)
+		} else {
+			jetResults = InstallJetBrainsPlugins(!opts.NonInteractive)
+		}
 		if len(jetResults) == 0 {
 			info("JetBrains IDEs", "not detected — skipped")
 		} else {
@@ -276,11 +337,11 @@ func Run(installPlugins bool) error {
 				case r.Err != nil:
 					fail(r.Label, r.Err.Error())
 				case r.Installed:
-					ok(r.Label, "plugin installed from marketplace · ai.blamely")
+					ok(r.Label, "plugin installed from "+pluginSource(localJetBrainsZip)+" · ai.blamely")
 					jetbrainsDirsInstalled = append(jetbrainsDirsInstalled, r.PluginsDir)
 					jetbrainsRestartNeeded = true
 				case r.Updated:
-					ok(r.Label, "plugin reinstalled to latest · ai.blamely")
+					ok(r.Label, "plugin reinstalled from "+pluginSource(localJetBrainsZip)+" · ai.blamely")
 					jetbrainsDirsInstalled = append(jetbrainsDirsInstalled, r.PluginsDir)
 					jetbrainsRestartNeeded = true
 				default:
