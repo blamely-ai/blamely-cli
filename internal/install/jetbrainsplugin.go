@@ -32,6 +32,13 @@ const blamelyJetBrainsPluginID = 31746
 // is how we recognise "already installed" and what `uninstall` removes.
 const blamelyJetBrainsDirGlob = "Blamely-intellij*"
 
+// pluginStagingPrefix names the directory a plugin replacement is prepared in. It
+// lives inside plugins/ so moving in and out of it never crosses a volume, even
+// when plugins/ itself is a mount or a junction. An IDE only looks for lib/,
+// classes/ and META-INF/ directly inside each plugins/ entry, so the packages one
+// level further down (new/<plugin>, old/<plugin>) are never loaded.
+const pluginStagingPrefix = ".blamely-staging-"
+
 // jetbrainsIDELabels is the set of JetBrains product names we offer the
 // Blamely plugin to, matched against each detected IDE's product-info.json
 // "name" field. Mirrors the plugin's listed compatibleVersions
@@ -93,7 +100,7 @@ type JetBrainsPluginResult struct {
 // the marketplace download is the only mechanism that works regardless of
 // whether the IDE is currently open.
 //
-// prompt allows asking the user to close a running IDE (see extractWithCloseRetry).
+// prompt allows asking the user to close a running IDE (see replaceWithCloseRetry).
 func InstallJetBrainsPlugins(prompt bool) []JetBrainsPluginResult {
 	ides, err := findJetBrainsIDEs()
 	if err != nil || len(ides) == 0 {
@@ -143,12 +150,7 @@ func InstallJetBrainsPlugins(prompt bool) []JetBrainsPluginResult {
 			}
 			cachedFile, cachedZipPath = file, zipPath
 		}
-		// Remove the existing plugin dir(s) before extracting so a renamed or
-		// older-versioned directory can't sit alongside the fresh one.
-		if alreadyPresent {
-			_ = removeJetBrainsPlugin(ide.PluginsDir)
-		}
-		if eerr := extractWithCloseRetry(cachedZipPath, ide.PluginsDir, ide.Label, prompt); eerr != nil {
+		if eerr := replaceWithCloseRetry(cachedZipPath, ide.PluginsDir, ide.Label, prompt); eerr != nil {
 			r.Err = eerr
 		} else if alreadyPresent {
 			r.Updated = true
@@ -186,10 +188,7 @@ func InstallJetBrainsPluginFromZip(zipPath string, prompt bool) []JetBrainsPlugi
 			continue
 		}
 		alreadyPresent := hasJetBrainsPlugin(ide.PluginsDir)
-		if alreadyPresent {
-			_ = removeJetBrainsPlugin(ide.PluginsDir)
-		}
-		if eerr := extractWithCloseRetry(zipPath, ide.PluginsDir, ide.Label, prompt); eerr != nil {
+		if eerr := replaceWithCloseRetry(zipPath, ide.PluginsDir, ide.Label, prompt); eerr != nil {
 			r.Err = eerr
 		} else if alreadyPresent {
 			r.Updated = true
@@ -217,9 +216,11 @@ func UninstallJetBrainsPlugins(pluginsDirs []string) error {
 
 // removeJetBrainsPlugin deletes every Blamely plugin directory under one IDE's
 // plugins dir (there should be at most one, but a botched prior install could
-// leave a renamed duplicate). Returns the first removal error, if any.
+// leave a renamed duplicate), and any staging leftovers. Returns the first removal
+// error, if any.
 func removeJetBrainsPlugin(pluginsDir string) error {
 	matches, _ := filepath.Glob(filepath.Join(pluginsDir, blamelyJetBrainsDirGlob))
+	matches = append(matches, pluginStagingDirs(pluginsDir)...)
 	var firstErr error
 	for _, m := range matches {
 		if err := os.RemoveAll(m); err != nil && firstErr == nil {
@@ -516,23 +517,22 @@ func downloadPluginZip(file string) (string, error) {
 	return tmp.Name(), nil
 }
 
-// extractPluginZip unpacks the plugin distribution zip directly into
-// pluginsDir, preserving the archive's internal layout. JetBrains plugin zips
-// contain a single top-level directory (e.g. "Blamely-intellij/") that becomes
-// the installed plugin's directory once it sits alongside the IDE's others.
-func extractPluginZip(zipPath, pluginsDir string) error {
+// extractPluginZip unpacks the plugin distribution zip into destDir, preserving
+// the archive's internal layout: a single top-level directory (e.g.
+// "Blamely-intellij/") that is the installed plugin's directory.
+func extractPluginZip(zipPath, destDir string) error {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("open plugin zip: %w", err)
 	}
 	defer r.Close()
 
-	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return err
 	}
-	cleanRoot := filepath.Clean(pluginsDir) + string(os.PathSeparator)
+	cleanRoot := filepath.Clean(destDir) + string(os.PathSeparator)
 	for _, f := range r.File {
-		dest := filepath.Join(pluginsDir, f.Name)
+		dest := filepath.Join(destDir, f.Name)
 		if !strings.HasPrefix(dest, cleanRoot) {
 			return fmt.Errorf("plugin zip entry escapes destination: %q", f.Name)
 		}
@@ -552,20 +552,122 @@ func extractPluginZip(zipPath, pluginsDir string) error {
 	return nil
 }
 
-// extractWithCloseRetry removes any existing Blamely plugin from pluginsDir and
-// extracts the new zip. On Windows a RUNNING IDE memory-maps its plugin JARs, so
-// overwriting them fails with ERROR_USER_MAPPED_FILE / sharing-violation — i.e.
-// "the IDE is open". When that happens and we have an interactive terminal, ask
-// the user to close the IDE and retry; otherwise return the error unchanged.
+// replaceJetBrainsPlugin installs the plugin zip into pluginsDir in place of any
+// version already there, all or nothing: on success only the new version is left, on
+// error the old one is still complete.
+//
+// The zip is unpacked into a staging directory first, so a bad zip or a full disk
+// never touches the installed plugin. The swap itself only renames directories.
+// Windows refuses to rename a directory while a file below it is open, whichever jar
+// that is, so a running IDE stops us before anything has changed.
+func replaceJetBrainsPlugin(zipPath, pluginsDir, label string) error {
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		return err
+	}
+	recoverPluginStaging(pluginsDir)
+
+	staging, err := os.MkdirTemp(pluginsDir, pluginStagingPrefix+"*")
+	if err != nil {
+		return err
+	}
+	newDir, oldDir := filepath.Join(staging, "new"), filepath.Join(staging, "old")
+	if err := extractPluginZip(zipPath, newDir); err != nil {
+		_ = os.RemoveAll(staging)
+		return err
+	}
+	fresh, _ := filepath.Glob(filepath.Join(newDir, blamelyJetBrainsDirGlob))
+	if len(fresh) == 0 {
+		_ = os.RemoveAll(staging)
+		return fmt.Errorf("plugin zip has no %s directory", blamelyJetBrainsDirGlob)
+	}
+	if err := os.Mkdir(oldDir, 0o755); err != nil {
+		_ = os.RemoveAll(staging)
+		return err
+	}
+
+	type move struct{ from, to string }
+	var moves []move
+	installed, _ := filepath.Glob(filepath.Join(pluginsDir, blamelyJetBrainsDirGlob))
+	for _, p := range installed {
+		moves = append(moves, move{p, filepath.Join(oldDir, filepath.Base(p))})
+	}
+	for _, p := range fresh {
+		moves = append(moves, move{p, filepath.Join(pluginsDir, filepath.Base(p))})
+	}
+	for i, m := range moves {
+		err := renamePluginDir(m.from, m.to)
+		if err == nil {
+			continue
+		}
+		var undoErr error
+		for i--; i >= 0; i-- {
+			undoErr = errors.Join(undoErr, renamePluginDir(moves[i].to, moves[i].from))
+		}
+		if undoErr != nil {
+			// The old version now exists only in staging: keep it, the next run
+			// puts it back (recoverPluginStaging).
+			return fmt.Errorf("could not replace the plugin (%w) or put the old version back (%v) — close %s and run the install again to repair it", err, undoErr, label)
+		}
+		_ = os.RemoveAll(staging)
+		return fmt.Errorf("could not replace the plugin, nothing was changed — close %s and run the install again: %w", label, err)
+	}
+
+	// The new version is live. Rename old/ first so that, should deleting it stop
+	// halfway, the remains can't be mistaken for a version worth restoring.
+	_ = os.Rename(oldDir, filepath.Join(staging, "trash"))
+	_ = os.RemoveAll(staging) // what can't be deleted now goes on the next run
+	return nil
+}
+
+func pluginStagingDirs(pluginsDir string) []string {
+	matches, _ := filepath.Glob(filepath.Join(pluginsDir, pluginStagingPrefix+"*"))
+	return matches
+}
+
+// recoverPluginStaging clears what an earlier replacement left behind. If that run
+// was cut off mid-swap, no plugin is installed and the old version sits in staging;
+// it is put back first.
+func recoverPluginStaging(pluginsDir string) {
+	for _, staging := range pluginStagingDirs(pluginsDir) {
+		var err error
+		if !hasJetBrainsPlugin(pluginsDir) {
+			old, _ := filepath.Glob(filepath.Join(staging, "old", blamelyJetBrainsDirGlob))
+			for _, p := range old {
+				err = errors.Join(err, renamePluginDir(p, filepath.Join(pluginsDir, filepath.Base(p))))
+			}
+		}
+		if err == nil {
+			_ = os.RemoveAll(staging)
+		}
+	}
+}
+
+// osRename is a variable so tests can simulate a locked directory on any OS.
+var osRename = os.Rename
+
+// renamePluginDir renames a directory, retrying for up to 2 seconds while Windows
+// reports it in use: an antivirus scan briefly holds files that were just written.
+func renamePluginDir(from, to string) error {
+	for attempt := 0; ; attempt++ {
+		err := osRename(from, to)
+		if err == nil || attempt == 10 || !ideRunningLockErr(err) {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// replaceWithCloseRetry runs replaceJetBrainsPlugin. When it fails because the IDE
+// is open and we have an interactive terminal, ask the user to close the IDE and
+// retry; otherwise return the error.
 //
 // prompt=false never asks. The setup wizard needs that: it runs us in a HIDDEN
 // console, whose stdin still looks interactive, so a prompt nobody can see would
 // hang the wizard forever.
-func extractWithCloseRetry(zipPath, pluginsDir, label string, prompt bool) error {
+func replaceWithCloseRetry(zipPath, pluginsDir, label string, prompt bool) error {
 	var reader *bufio.Reader
 	for {
-		_ = removeJetBrainsPlugin(pluginsDir) // best-effort; may itself fail if locked
-		err := extractPluginZip(zipPath, pluginsDir)
+		err := replaceJetBrainsPlugin(zipPath, pluginsDir, label)
 		if err == nil {
 			return nil
 		}
@@ -633,7 +735,9 @@ func writeZipEntry(f *zip.File, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, rc)
-	return err
+	if _, err = io.Copy(out, rc); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
